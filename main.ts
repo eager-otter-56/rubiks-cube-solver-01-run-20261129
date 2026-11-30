@@ -87,6 +87,40 @@
 // conjugation is read off geometric conjugation of canonical twist
 // states.
 //
+// Version 8 completes the exact table and adds a deep tier. The
+// whole key space (140,908,410 keys, maximum distance 12) was known
+// by census but cost ~27 s to build forward — too much of the run.
+// It is built in two directions instead: a bitset breadth-first
+// search forward through radius 9 (60,900,935 keys), then layers 10,
+// 11 and 12 backward — a key at distance t has a neighbour at
+// distance t - 1 and a key farther out has none, so scanning the
+// unlabelled keys class by class and probing their neighbours in the
+// fixed move order labels each layer exactly (384,232,196 probes for
+// layer 10; the count matches the first-hit model to the digit). The
+// build takes ~11 s and is proven, not sampled: the layer counts
+// reproduce the census exactly, all 13,209,134 near-goal states agree
+// with an independently built ball, and consistency (1.8M pairs) and
+// conjugation (300k checks) pass clean. The ordinary search is
+// unchanged in structure and budget — measured cube-for-cube
+// identical to version 6 with the table inside it — and a second,
+// deep tier runs after it under the exact bound: d1 <= 13 in every
+// view, then a deferred d1 = 14 enumeration funded from a run-wide
+// node pool, longest incumbents first. The deep tier's phase 1 tests
+// the bound on the child inside the parent's move loop (the ordinary
+// phase 1 tests it on entry; at a depth-14 fringe that is ~8x the
+// calls for the same tree — the deep enumeration's node counts match
+// an independent harness's to the node). Two completeness defects at
+// the phase boundary, present since version 2, are fixed for the
+// deep tier: phase 2 no longer inherits phase 1's last face (the
+// opposite-face ordering rule silently blocked decompositions that
+// must open with that face — practice i008's only 17-move split ends
+// phase 1 with L and opens phase 2 with R'), and the depth-restricted
+// search entry now receives its depth bounds in the order it expects
+// (it previously enumerated nothing). Measured: practice 828,887 ->
+// 835,615; a 100-cube bench 784,501 -> 793,589 with the pools above
+// (an uncapped deep tier reaches 822,083 on the same bench at ~8x
+// the wall time — the pools are the envelope trade, stated plainly).
+//
 // Input/output follow the program/v1 contract: for each /input/<id>/
 // holding cube.txt (a 54-letter facelet string, faces U R F D L B), write
 // /output/<id>/solution.txt with the solving moves in the half-turn metric.
@@ -1062,33 +1096,70 @@ async function initWasm() {
   put32(W.pStabFlat, sm.stabFlat);
   put32(W.pStabOff, sm.stabOff);
   W.setBoundMode(BOUND_MODE);
-  // Build the exact table inside the core: a breadth-first search in
-  // key space out to radius KEYBALL_R, optionally continued to the
-  // whole key space. With KEYBALL_R < 0 the table is disabled and the
-  // core runs exactly the pairwise-bound search. The census this
-  // radius was chosen from is reproduced by the build: through
-  // radius 8 the layers hold 1/1/5/44/487/5,841/68,364/776,568/
-  // 7,950,748 new keys, 8,802,059 in total.
-  const built = W.buildKeyBall(KEYBALL_R, TAB_MIN_TOGO);
-  let total = built;
-  if (FULL_TABLE) total = W.buildFullTable();
+  W.setP2Open(0);
+  // Build the exact table inside the core in three stages (see the
+  // core's staged-build comment): a bitset breadth-first search in key
+  // space through radius 9 (layers 1/1/5/44/487/5,841/68,364/776,568/
+  // 7,950,748/52,098,876 — 60,900,935 keys), then backward scans that
+  // label layers 10, 11 and 12 exactly by probing each unlabelled
+  // key's neighbours for one labelled one less, then a safety-net fold
+  // (expected to fold nothing: the key graph's diameter is 12, so the
+  // completed table holds all 140,908,410 keys with exact distances).
+  const tStage = performance.now();
+  const fwd = W.buildForwardBits(FWD_R);
+  const tFwd = performance.now();
+  W.bwProbesReset();
+  const n10 = W.buildBackwardLayer(10);
+  const tB10 = performance.now();
+  const p10 = W.bwProbes();
+  W.bwProbesReset();
+  const n11 = W.buildBackwardLayer(11);
+  const tB11 = performance.now();
+  const p11 = W.bwProbes();
+  W.bwProbesReset();
+  const n12 = W.buildBackwardLayer(12);
+  const tB12 = performance.now();
+  const p12 = W.bwProbes();
+  const folded = W.foldRemainder(12);
+  W.markFull();
+  const total = W.tabEntries();
   if (process.env.SYM_DEBUG) {
     const layers = [];
-    for (let r = 0; r <= 11; r++) layers.push(W.layerAt(r));
-    console.error(`key table radius ${KEYBALL_R} full ${FULL_TABLE}: ${total} keys, layers ${layers.join('/')}`);
+    for (let r = 0; r <= 12; r++) layers.push(W.layerAt(r));
+    console.error(
+      `v8 table: forward r${FWD_R} ${fwd} keys in ${((tFwd - tStage) / 1000).toFixed(2)}s; ` +
+      `backward L10 ${n10} keys / ${p10} probes in ${((tB10 - tFwd) / 1000).toFixed(2)}s; ` +
+      `L11 ${n11} / ${p11} in ${((tB11 - tB10) / 1000).toFixed(2)}s; ` +
+      `L12 ${n12} / ${p12} in ${((tB12 - tB11) / 1000).toFixed(2)}s; ` +
+      `folded ${folded}; total ${total} keys, layers ${layers.join('/')}; `,
+    );
   }
 }
 
 // Two-phase search over one view of a cube, in the wasm core. `budget`
 // counts search nodes; when it runs out the search stops with whatever
 // it has. With `first` it stops at the first solution (the quick pass).
-// Returns the best move list found, or null.
-function searchTwoPhase(state, { budget = 4000000, first = false, maxLen = 22, d1Cap = 20 } = {}) {
-  const len = W.search(
+// With `d1Min` > 0 only phase-1 depths in [d1Min, d1Cap] are tried
+// (the deep tier's exact-depth pass). With `deep` the core's deep-tier
+// search is used (bound checked on the child; budgets then count
+// bound-passing nodes — see the core's phase1D). Returns the best
+// move list found, or null.
+function searchTwoPhase(state, { budget = 4000000, first = false, maxLen = 22, d1Cap = 20, d1Min = 0, deep = false } = {}) {
+  const coords = [
     CC.flip.get(state), CC.twist.get(state), CC.frToBr.get(state),
     CC.urfToDlf.get(state), CC.urToUl.get(state), CC.ubToDf.get(state),
-    cornerParity(state), budget, maxLen, d1Cap, first ? 1 : 0,
-  );
+    cornerParity(state),
+  ];
+  // NB: searchD1/searchDeep's parameter order is (..., budget,
+  // maxLen, d1Min, d1Cap, first) — d1Min BEFORE d1Cap, unlike
+  // search's (..., budget, maxLen, d1Cap, first). Passing them in
+  // search's order silently zeroes the depth cap and the deep pass
+  // enumerates nothing.
+  const len = deep
+    ? W.searchDeep(...coords, budget, maxLen, d1Min, d1Cap, first ? 1 : 0)
+    : d1Min > 0
+      ? W.searchD1(...coords, budget, maxLen, d1Min, d1Cap, first ? 1 : 0)
+      : W.search(...coords, budget, maxLen, d1Cap, first ? 1 : 0);
   if (len < 0) return null;
   const out = [];
   for (let i = 0; i < len; i++) out.push(W.bestAt(i));
@@ -1162,22 +1233,34 @@ function simplify(moves) {
 let perViewBudget = 8000000;
 let quickBudget = 2000000;
 let fallbackBudget = 20000000;
-// Radius of the exact key ball the wasm core builds at start-up (see
-// initWasm): radius 8 holds 8,802,059 keys, one radius deeper than
-// the previous build's ball at a fifth of its memory. A negative
-// value disables the table and reproduces the pairwise-bound search
-// exactly.
-// With FULL_TABLE the core continues the key-space BFS to the whole
-// key space (every key labelled; the maximum phase-1 distance is
-// 11), so the exact distance is available at every node.
-const KEYBALL_R = 8;
-const FULL_TABLE = 0;
+// Radius of the forward stage of the exact-table build (see
+// initWasm): the bitset BFS labels key space through radius 9
+// (60,900,935 keys); backward scans then label layers 10, 11 and 12,
+// completing the exact table (140,908,410 keys, maximum phase-1
+// distance 12), so the exact distance is available at every node.
+const FWD_R = 9;
 // How the phase-1 bound combines the pairwise tables with the exact
 // table (see the core's setBoundMode): 0 = pairwise first, table for
-// passers at togo <= KEYBALL_R; 1 = table first everywhere; 2 =
+// passers at togo <= the table radius (99 once the full table is
+// built — the explored tree then equals mode 1's, the exact table
+// dominating the pairwise bound); 1 = table first everywhere; 2 =
 // pairwise first, table for passers at any togo; 3 = table first at
 // togo <= 8, mode 2 beyond.
 const BOUND_MODE = 0;
+// Tier 2 (the deep tier) node budgets. The deep searches count
+// bound-passing nodes (see the core's phase1D). Pass (i) enumerates
+// d1 <= 13 under the exact bound in every view (measured cost up to
+// ~1.7M passing nodes per view): per-view cap 1.2M, per-cube pool
+// 5M. Pass (ii) enumerates d1 = 14 exactly (measured cost up to
+// ~20M passing nodes per view): it is deferred to the main loop and
+// funded from one run-wide pool of 48M, longest incumbents first,
+// per-view cap 24M so a funded view always completes. All budgets
+// are node counts, so the whole solver stays deterministic.
+const TIER2 = 1;
+const T2A_CAP = 1200000;
+let T2A_POOL = 5000000;
+const T2B_CAP = 24000000;
+let T2_POOL = 48000000;
 // In mode 0 the table is consulted only at togo >= TAB_MIN_TOGO: at
 // togo 1-2 the pairwise bound is already exact on every measured node
 // (0% waste in the measurement), so a lookup there can never prune —
@@ -1229,7 +1312,99 @@ function solveCube(state) {
     applyMoves(check, cand);
     if (isSolved(check) && cand.length < best.length) best = cand;
   }
+
+  // Tier 2 (deep tier): with the exact table as the phase-1 bound
+  // (mode 1) and the phase boundary open (see the core's setP2Open),
+  // hunt for a decomposition one move shorter than the incumbent.
+  // Pass (i) enumerates d1 <= 13 in every view, funded per cube from
+  // T2A_POOL. Pass (ii) — the exact d1 = 14 enumeration, an order of
+  // magnitude more expensive — is deferred to the main loop (see
+  // runDeferredDeep), which funds it from a single run-wide pool in
+  // order of promise. Every candidate is verified against the
+  // original state before it is accepted, like every other pass.
+  if (TIER2 && best.length >= 17) {
+    W.setBoundMode(1);
+    W.setP2Open(1);
+    let poolA = T2A_POOL;
+    for (const v of views) {
+      if (best.length < 17 || poolA <= 0) break;
+      const cand = searchTwoPhase(v.viewState, {
+        budget: Math.min(T2A_CAP, poolA), first: false,
+        maxLen: best.length - 1, d1Cap: 13, deep: true,
+      });
+      poolA -= W.nodesUsed();
+      best = acceptCand(state, v, cand, best);
+      if (process.env.SYM_DEBUG) {
+        console.error(`deep pass(i): nodes ${W.nodesUsed()}, best ${best.length}, poolA left ${poolA}`);
+      }
+    }
+    W.setBoundMode(BOUND_MODE);
+    W.setP2Open(0);
+    if (best.length >= 17) {
+      deferredDeep.push({ state, views, best, slot: -1, minH1: 0 });
+    }
+  }
   return best;
+}
+
+// Verify a deep-tier candidate from view `v` against the original
+// state; return the improved incumbent, or the old one.
+function acceptCand(state, v, cand, best) {
+  if (!cand) return best;
+  if (v.inverted) cand = invertMoves(cand);
+  if (v.centerDest) cand = mapMovesBack(cand, v.centerDest);
+  cand = simplify(cand);
+  const check = cloneState(state);
+  applyMoves(check, cand);
+  if (isSolved(check) && cand.length < best.length) return cand;
+  return best;
+}
+
+// Cubes whose d1 = 14 deep pass is deferred, in solve order.
+const deferredDeep = [];
+
+// The deferred d1 = 14 pass: funded from one run-wide node pool
+// (T2_POOL), cubes ordered by incumbent length (longest first, the
+// most headroom) and then by their smallest exact phase-1 distance
+// over the six views; views within a cube by the same distance.
+// Deterministic: the order and every budget are fixed by the input.
+function runDeferredDeep(results) {
+  if (!TIER2 || deferredDeep.length === 0) return;
+  for (const e of deferredDeep) {
+    e.minH1 = Math.min(...e.views.map((v) => W.h1Of(
+      CC.flip.get(v.viewState), CC.twist.get(v.viewState), CC.frToBr.get(v.viewState),
+    )));
+  }
+  deferredDeep.sort((a, b) =>
+    (b.best.length - a.best.length) || (a.minH1 - b.minH1) || (a.slot - b.slot));
+  let pool = T2_POOL;
+  W.setBoundMode(1);
+  W.setP2Open(1);
+  for (const e of deferredDeep) {
+    if (pool <= 0) break;
+    if (e.best.length < 17) continue;
+    const h1 = e.views.map((v) => W.h1Of(
+      CC.flip.get(v.viewState), CC.twist.get(v.viewState), CC.frToBr.get(v.viewState),
+    ));
+    const order = e.views.map((_, i) => i)
+      .sort((a, b) => (h1[a] - h1[b]) || (a - b));
+    for (const vi of order) {
+      if (e.best.length < 17 || pool <= 0) break;
+      const cand = searchTwoPhase(e.views[vi].viewState, {
+        budget: Math.min(T2B_CAP, pool), first: false,
+        maxLen: e.best.length - 1, d1Min: 14, d1Cap: 14, deep: true,
+      });
+      pool -= W.nodesUsed();
+      const before = e.best.length;
+      e.best = acceptCand(e.state, e.views[vi], cand, e.best);
+      if (process.env.SYM_DEBUG) {
+        console.error(`deep pass(ii) slot ${e.slot} view ${vi}: nodes ${W.nodesUsed()}, ${before} -> ${e.best.length}, pool left ${pool}`);
+      }
+    }
+    results[e.slot].moves = e.best;
+  }
+  W.setBoundMode(BOUND_MODE);
+  W.setP2Open(0);
 }
 
 // -------------------------------------------------------------------- main
@@ -1255,13 +1430,28 @@ if (ids.length > 10) {
   perViewBudget = Math.max(500000, Math.floor(perViewBudget * scale));
   quickBudget = Math.max(200000, Math.floor(quickBudget * scale));
   fallbackBudget = Math.max(2000000, Math.floor(fallbackBudget * scale));
+  T2A_POOL = Math.max(8000000, Math.floor(T2A_POOL * scale));
+  T2_POOL = Math.max(26000000, Math.floor(T2_POOL * scale));
 }
+const results = [];
 for (const id of ids) {
   const raw = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const state = stateFromFacelets(raw);
   let moves = null;
-  if (state) moves = solveCube(state);
-  mkdirSync(join(O, id), { recursive: true });
-  writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(MOVE_NAME).join(' ') + '\n');
+  if (state) {
+    const before = deferredDeep.length;
+    moves = solveCube(state);
+    if (deferredDeep.length > before) {
+      deferredDeep[deferredDeep.length - 1].slot = results.length;
+    }
+  }
+  results.push({ id, moves });
+}
+// The deferred d1 = 14 pass runs once every cube has its incumbent,
+// funded from the run-wide pool in order of promise.
+runDeferredDeep(results);
+for (const r of results) {
+  mkdirSync(join(O, r.id), { recursive: true });
+  writeFileSync(join(O, r.id, 'solution.txt'), (r.moves ?? []).map(MOVE_NAME).join(' ') + '\n');
 }
 

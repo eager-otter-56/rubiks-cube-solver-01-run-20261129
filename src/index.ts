@@ -193,7 +193,13 @@ function labelNode(node: i32, r: i32, frontier: bool): i32 {
   const off = g32(bStabOff, c);
   const end = g32(bStabOff, c + 1);
   let added = 0;
-  for (let k = off; k < end; k++) {
+  // The first stabilizer entry is always the identity (sym 0, which
+  // stabilizes every class), and the caller has just probed `node`
+  // itself as unlabelled — label it without a redundant probe.
+  kdSet(node, r);
+  added++;
+  if (frontier) bfsPushNext(node);
+  for (let k = off + 1; k < end; k++) {
     const tau = g32(bStabFlat, k);
     const n2 = c * N_TWIST + g32(bConjTwist, tau * N_TWIST + u);
     if (kdGet(n2) == 15) {
@@ -293,6 +299,520 @@ export function tabEntries(): i32 { return tabCount; }
 export function layerAt(r: i32): i32 { return layerCounts[r]; }
 export function keyDistAt(key: i32): i32 { const d = kdGet(key); return d == 15 ? -1 : d; }
 
+// The exact phase-1 distance of a root state given by its flip and
+// twist coordinates and its frToBr coordinate (the slice combination
+// is fr / 24), or -1 when outside the built radius.
+export function h1Of(flip: i32, twist: i32, fr: i32): i32 {
+  return tabLookup(flip, twist, fr / N_SLICE_PERM);
+}
+
+// ---- fast full-table build -----------------------------------------
+// The scan-based buildFullTable above costs ~10 ns per edge: every
+// successor pays for the classidx and sym lookups inside keyOf, and
+// the layer scan touches all 140.9M keys per radius. The fast build
+// folds those two lookups into per-(class, move) successor tables —
+// for a node (c, u) and move m the successor key is
+//   cbBase[c][m] + conjTwist[cbSym[c][m]][ mvTwist[u][m] ]
+// because the successor's flip-slice coordinate depends only on the
+// class representative and the move — and walks the frontier as a
+// bitset over the key space (two 17.6 MB bitsets, ping-ponged), so
+// no per-radius scan and no frontier list (the r10 layer alone holds
+// 76M keys, far beyond a u32 list inside the memory envelope).
+const cbBaseA = new Int32Array(N_CLASS * 18);
+const cbSymA = new Int32Array(N_CLASS * 18);
+let bCbBase: usize = 0;
+let bCbSym: usize = 0;
+let cbBuilt: bool = false;
+
+export function buildClassMoves(): void {
+  if (cbBuilt) return;
+  cbBuilt = true;
+  bCbBase = cbBaseA.dataStart;
+  bCbSym = cbSymA.dataStart;
+  for (let c = 0; c < N_CLASS; c++) {
+    const rep = g32(bReps, c);
+    const fb = (rep / N_SLICE) * 18;
+    const sb = (rep % N_SLICE) * 18;
+    const cb = c * 18;
+    for (let m = 0; m < 18; m++) {
+      const nfs = g32(bMvFlip, fb + m) * N_SLICE + g32(bMvSlice, sb + m);
+      s32(bCbBase, cb + m, g32(bClassidx, nfs) * N_TWIST);
+      s32(bCbSym, cb + m, g32(bSym, nfs));
+    }
+  }
+}
+
+const N_BITS_WORDS: i32 = (N_KEY + 31) / 32;
+const bitsA = new Uint32Array((N_KEY + 31) / 32);
+const bitsB = new Uint32Array((N_KEY + 31) / 32);
+let curBits: usize = 0;
+let nextBits: usize = 0;
+
+// Label `node` and all its stabilizer images at radius r, setting
+// their bits in the next frontier bitset; returns the new count.
+function labelNodeBits(node: i32, r: i32): i32 {
+  const c = node / N_TWIST;
+  const u = node % N_TWIST;
+  const off = g32(bStabOff, c);
+  const end = g32(bStabOff, c + 1);
+  let added = 0;
+  // Identity image first, unconditionally (see labelNode).
+  kdSet(node, r);
+  {
+    const p = nextBits + (usize(node >> 5) << 2);
+    store<u32>(p, load<u32>(p) | (u32(1) << (node & 31)));
+  }
+  added++;
+  for (let k = off + 1; k < end; k++) {
+    const tau = g32(bStabFlat, k);
+    const n2 = c * N_TWIST + g32(bConjTwist, tau * N_TWIST + u);
+    if (kdGet(n2) == 15) {
+      kdSet(n2, r);
+      const p = nextBits + (usize(n2 >> 5) << 2);
+      store<u32>(p, load<u32>(p) | (u32(1) << (n2 & 31)));
+      added++;
+    }
+  }
+  return added;
+}
+
+// Expand one key node under all 18 moves via the successor tables.
+// All 18 successor keys are computed first (small-table work), then
+// the distance probes and labels run — measured ~20-27% faster than
+// the interleaved form in the expansion micro-benchmark, because the
+// probes' memory latency overlaps instead of serializing behind
+// each key computation. (Chunked and dual-node batching measured
+// slower; per-node batching is the winner.)
+function expandFast(c: i32, u: i32, r: i32): i32 {
+  const cb = c * 18;
+  const tb = u * 18;
+  const ks = keyScratch.dataStart;
+  for (let m = 0; m < 18; m++) {
+    const ntw = g32(bMvTwist, tb + m);
+    s32(ks, m, g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw));
+  }
+  let added = 0;
+  for (let m = 0; m < 18; m++) {
+    const nkey = g32(ks, m);
+    if (kdGet(nkey) == 15) added += labelNodeBits(nkey, r);
+  }
+  return added;
+}
+
+// Breadth-first build of the ENTIRE exact table (every key labelled)
+// using the bitset frontier. Labels and layer counts are identical to
+// the list/scan builds — breadth-first layers are canonical — only
+// the price differs. Returns the number of labelled keys.
+export function buildFullTableFast(): i32 {
+  buildClassMoves();
+  tabCount = 0;
+  for (let i = 0; i < 16; i++) layerCounts[i] = 0;
+  for (let i = 0; i < keyDist.length; i++) store<u8>(bKeyDist + usize(i), u8(255));
+  curBits = bitsA.dataStart;
+  nextBits = bitsB.dataStart;
+  for (let i = 0; i < N_BITS_WORDS; i++) {
+    store<u32>(curBits + (usize(i) << 2), u32(0));
+    store<u32>(nextBits + (usize(i) << 2), u32(0));
+  }
+  // Layer 0: label into nextBits, then swap so curBits holds layer 0.
+  const start = g32(bClassidx, 494) * N_TWIST;
+  const added0 = labelNodeBits(start, 0);
+  let t = curBits; curBits = nextBits; nextBits = t;
+  layerCounts[0] = added0;
+  tabCount += added0;
+  let r = 0;
+  let layerAdded = added0;
+  while (layerAdded > 0 && r < 15) {
+    r++;
+    let added = 0;
+    // Walk the frontier in key order, tracking (class, twist)
+    // incrementally — a division per node measurably taxes the walk.
+    let c = 0;
+    let u = 0;
+    for (let w = 0; w < N_BITS_WORDS; w++) {
+      let word = load<u32>(curBits + (usize(w) << 2));
+      while (word != 0) {
+        const bit = i32(ctz(word));
+        word &= word - 1;
+        const key = (w << 5) + bit;
+        if (key >= N_KEY) break;
+        // Advance (c, u) to `key` by the gap from the previous key.
+        // (c * N_TWIST + u) is the previously processed key.
+        let gap = key - (c * N_TWIST + u);
+        while (gap >= N_TWIST - u) { gap -= N_TWIST - u; c++; u = 0; }
+        u += gap;
+        added += expandFast(c, u, r);
+      }
+    }
+    layerCounts[r] = added;
+    tabCount += added;
+    // Clear the spent frontier and swap.
+    for (let i = 0; i < N_BITS_WORDS; i++) store<u32>(curBits + (usize(i) << 2), u32(0));
+    t = curBits; curBits = nextBits; nextBits = t;
+    layerAdded = added;
+  }
+  tabR = 99;
+  return tabCount;
+}
+
+// ---- v8 staged build: forward bitset BFS + backward scan ------------
+// The full exact table in three stages. Stage 1 is the bitset forward
+// BFS (the buildFullTableFast engine) stopped after layer R: exact
+// labels through R with stabilizer closure. Stage 2 labels one further
+// layer BACKWARD: a key at distance t has a neighbour at distance t-1
+// (the penultimate node of any shortest path), and a key at distance
+// greater than t has none (one move changes the key distance by at
+// most one), so scanning the still-unlabelled keys in class units
+// (fixed class, all 2187 twists, per move — the layout measured at
+// 2.2 ns/probe) and probing the key-graph neighbours in the fixed move
+// order labels layer t exactly. The neighbour probed for (class c,
+// twist u) under move m is the same successor the forward BFS expands
+// (cbBase/cbSym + conjTwist over the transposed twist table); the 18
+// moves are closed under inversion, so this successor relation is the
+// true adjacency of the key graph — probing it in either direction
+// tests the same edges. No stabilizer-closure writes are needed in a
+// backward pass: every key finds its own distance. Stage 3 folds any
+// key still unlabelled to a caller-chosen value as a safety net (an
+// admissible bound when the value does not exceed the true distance);
+// after backward passes for layers 10, 11 and 12 the expected fold
+// count is zero, the key graph's diameter being 12.
+
+const twTA = new Int32Array(18 * N_TWIST); // twist table transposed: twT[m * 2187 + t]
+let twTBuilt = false;
+
+// buildTwistT builds the move-major form of the twist table so the
+// backward scan streams twists sequentially.
+export function buildTwistT(): void {
+  if (twTBuilt) return;
+  twTBuilt = true;
+  const bTwT = twTA.dataStart;
+  const bTwist = mvTwist.dataStart;
+  for (let t = 0; t < N_TWIST; t++) {
+    const tb = t * 18;
+    for (let m = 0; m < 18; m++) {
+      s32(bTwT, m * N_TWIST + t, g32(bTwist, tb + m));
+    }
+  }
+}
+
+// buildForwardBits(R): the buildFullTableFast bitset BFS, stopped
+// after layer R has been labelled; tabR is set to R. Layer counts and
+// labels are identical to the full build's first R layers.
+export function buildForwardBits(R: i32): i32 {
+  buildClassMoves();
+  tabCount = 0;
+  for (let i = 0; i < 16; i++) layerCounts[i] = 0;
+  for (let i = 0; i < keyDist.length; i++) store<u8>(bKeyDist + usize(i), u8(255));
+  curBits = bitsA.dataStart;
+  nextBits = bitsB.dataStart;
+  for (let i = 0; i < N_BITS_WORDS; i++) {
+    store<u32>(curBits + (usize(i) << 2), u32(0));
+    store<u32>(nextBits + (usize(i) << 2), u32(0));
+  }
+  const start = g32(bClassidx, 494) * N_TWIST;
+  const added0 = labelNodeBits(start, 0);
+  let t = curBits; curBits = nextBits; nextBits = t;
+  layerCounts[0] = added0;
+  tabCount += added0;
+  let r = 0;
+  let layerAdded = added0;
+  while (layerAdded > 0 && r < R) {
+    r++;
+    let added = 0;
+    let c = 0;
+    let u = 0;
+    for (let w = 0; w < N_BITS_WORDS; w++) {
+      let word = load<u32>(curBits + (usize(w) << 2));
+      while (word != 0) {
+        const bit = i32(ctz(word));
+        word &= word - 1;
+        const key = (w << 5) + bit;
+        if (key >= N_KEY) break;
+        let gap = key - (c * N_TWIST + u);
+        while (gap >= N_TWIST - u) { gap -= N_TWIST - u; c++; u = 0; }
+        u += gap;
+        added += expandFast(c, u, r);
+      }
+    }
+    layerCounts[r] = added;
+    tabCount += added;
+    for (let i = 0; i < N_BITS_WORDS; i++) store<u32>(curBits + (usize(i) << 2), u32(0));
+    t = curBits; curBits = nextBits; nextBits = t;
+    layerAdded = added;
+  }
+  tabR = R;
+  return tabCount;
+}
+
+// Probes performed by buildBackwardLayer (cumulative).
+let bwProbesG: i64 = 0;
+export function bwProbes(): f64 { return bwProbesG as f64; }
+export function bwProbesReset(): void { bwProbesG = 0; }
+
+// Scratch list of one class's still-unlabelled twists.
+const unlab = new Int32Array(N_TWIST);
+
+// buildBackwardLayer(target): label every still-unlabelled key that
+// has a neighbour labelled target - 1 with the value target. A key
+// labelled during this pass cannot cause another key to be labelled
+// in the same pass (only the value target - 1 is probed for), so the
+// pass is exact whenever layers below target are. Each class's
+// unlabelled twists are collected once, then probed move by move in
+// the fixed move order (each pass compacts out the keys it labels),
+// so every key is probed exactly until its first hit — the probe
+// count is the first-hit count of the per-key scan. Returns the
+// number of keys labelled.
+export function buildBackwardLayer(target: i32): i32 {
+  buildClassMoves();
+  buildTwistT();
+  const want = target - 1;
+  const bTwT = twTA.dataStart;
+  const unlabB = unlab.dataStart;
+  let labelled = 0;
+  for (let c = 0; c < N_CLASS; c++) {
+    const keyBase = c * N_TWIST;
+    let n = 0;
+    for (let u = 0; u < N_TWIST; u++) {
+      if (kdGet(keyBase + u) == 15) { s32(unlabB, n, u); n++; }
+    }
+    if (n == 0) continue;
+    const cb = c * 18;
+    for (let m = 0; m < 18; m++) {
+      if (n == 0) break;
+      const tBase = g32(bCbBase, cb + m);
+      const cj = g32(bCbSym, cb + m) * N_TWIST;
+      const tb = m * N_TWIST;
+      // Probe in ascending twist order (the transposed twist row
+      // streams sequentially) and compact the survivors in place;
+      // labelled keys drop out of the list.
+      let j = 0;
+      for (let i = 0; i < n; i++) {
+        const u = g32(unlabB, i);
+        const ntw = g32(bTwT, tb + u);
+        bwProbesG++;
+        if (kdGet(tBase + g32(bConjTwist, cj + ntw)) == want) {
+          kdSet(keyBase + u, target);
+          labelled++;
+        } else {
+          s32(unlabB, j, u);
+          j++;
+        }
+      }
+      n = j;
+    }
+  }
+  layerCounts[target] = labelled;
+  tabCount += labelled;
+  return labelled;
+}
+
+// foldRemainder(v): safety net — set every still-unlabelled key to v.
+// N_KEY is even, so the nibble array holds exactly N_KEY nibbles and
+// no phantom entry is counted. Returns the number of keys folded.
+export function foldRemainder(v: i32): i32 {
+  let folded = 0;
+  const nb = keyDist.length;
+  const both = v | (v << 4);
+  for (let i = 0; i < nb; i++) {
+    const p = bKeyDist + usize(i);
+    const b = load<u8>(p) as i32;
+    if (b == 255) { store<u8>(p, u8(both)); folded += 2; }
+    else if ((b & 15) == 15) { store<u8>(p, u8((b & 240) | v)); folded++; }
+    else if ((b >> 4) == 15) { store<u8>(p, u8((b & 15) | (v << 4))); folded++; }
+  }
+  tabCount += folded;
+  return folded;
+}
+
+// markFull: after the staged build, open the table to every togo.
+export function markFull(): void { tabR = 99; }
+
+// The same full build with the layer walk done by scanning the
+// distance array (the v6 buildFullTable structure) but expanding via
+// the successor tables: buildKeyBall first (list frontier, radii
+// <= 8), then one scan per remaining radius. Kept as an alternative
+// engine; the two builds must produce identical labels.
+export function buildFullTableScan2(): i32 {
+  buildClassMoves();
+  buildKeyBall(8, 0);
+  let r = 9;
+  while (r <= 15) {
+    let added = 0;
+    for (let c = 0; c < N_CLASS; c++) {
+      const base = c * N_TWIST;
+      for (let u = 0; u < N_TWIST; u++) {
+        if (kdGet(base + u) == r - 1) added += expandNodeScan(c, u, r);
+      }
+    }
+    tabCount += added;
+    layerCounts[r] = added;
+    if (added == 0) break;
+    r++;
+  }
+  tabR = 99;
+  return tabCount;
+}
+
+// ---- expansion micro-benchmark (development only) ------------------
+// benchExpand builds the ball to R=7 (frontier list = the 776,568
+// layer-7 nodes) and re-expands that frontier `reps` times WITHOUT
+// labelling, counting kdGet hits, under four successor variants:
+//   0 = successor tables (cbBase/cbSym) + kdGet
+//   1 = v6-style keyOf per edge + kdGet
+//   2 = successor tables only (keys summed into a sink)
+//   3 = kdGet only (successor keys replaced by cheap arithmetic)
+// It isolates where the per-edge cost of the full build sits.
+let edgeSink: i32 = 0;
+export function edgeSinkVal(): i32 { return edgeSink; }
+const keyScratch = new Int32Array(18);
+
+function benchNode(c: i32, u: i32, varSel: i32): i32 {
+  const tb = u * 18;
+  let acc = 0;
+  if (varSel == 0) {
+    const cb = c * 18;
+    for (let m = 0; m < 18; m++) {
+      const ntw = g32(bMvTwist, tb + m);
+      const nkey = g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw);
+      if (kdGet(nkey) == 15) acc++;
+    }
+  } else if (varSel == 1) {
+    const rep = g32(bReps, c);
+    const fb = (rep / N_SLICE) * 18;
+    const sb = (rep % N_SLICE) * 18;
+    for (let m = 0; m < 18; m++) {
+      const ntw = g32(bMvTwist, tb + m);
+      const nfs = g32(bMvFlip, fb + m) * N_SLICE + g32(bMvSlice, sb + m);
+      if (kdGet(keyOf(ntw, nfs)) == 15) acc++;
+    }
+  } else if (varSel == 4) {
+    // Batched: all 18 successor keys first (small-table work only),
+    // then the 18 distance probes, so the probes' memory latency
+    // overlaps instead of serializing behind each key computation.
+    const cb = c * 18;
+    const ks = keyScratch.dataStart;
+    for (let m = 0; m < 18; m++) {
+      const ntw = g32(bMvTwist, tb + m);
+      s32(ks, m, g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw));
+    }
+    for (let m = 0; m < 18; m++) {
+      if (kdGet(g32(ks, m)) == 15) acc++;
+    }
+  } else if (varSel == 2) {
+    const cb = c * 18;
+    for (let m = 0; m < 18; m++) {
+      const ntw = g32(bMvTwist, tb + m);
+      acc += g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw);
+    }
+  } else {
+    const base = c * N_TWIST + u * 18;
+    for (let m = 0; m < 18; m++) {
+      if (kdGet((base + m) % N_KEY) == 15) acc++;
+    }
+  }
+  return acc;
+}
+
+export function benchExpand(varSel: i32, reps: i32): i32 {
+  buildClassMoves();
+  buildKeyBall(7, 0);
+  let sink = 0;
+  for (let rep = 0; rep < reps; rep++) {
+    for (let i = 0; i < bfsCurN; i++) {
+      const node = i32(load<u32>(bfsCur.dataStart + (usize(i) << 2)));
+      sink += benchNode(node / N_TWIST, node % N_TWIST, varSel);
+    }
+  }
+  edgeSink = sink;
+  return bfsCurN;
+}
+
+// Variant 5: chunked batching. The frontier is processed in chunks;
+// for each chunk, ALL successor keys are computed into a scratch
+// buffer first (streaming, small-table work), and only then are all
+// distance probes issued — the probe stream runs against keys that
+// sit in L2/L3 while the DRAM probes pipeline behind them.
+const keyScratch2 = new Int32Array(36);
+export function benchExpandDual(reps: i32): i32 {
+  buildClassMoves();
+  buildKeyBall(7, 0);
+  const ks = keyScratch2.dataStart;
+  let sink = 0;
+  for (let rep = 0; rep < reps; rep++) {
+    let i = 0;
+    for (; i + 1 < bfsCurN; i += 2) {
+      for (let half = 0; half < 2; half++) {
+        const node = i32(load<u32>(bfsCur.dataStart + (usize(i + half) << 2)));
+        const cb = (node / N_TWIST) * 18;
+        const tb = (node % N_TWIST) * 18;
+        const out = half * 18;
+        for (let m = 0; m < 18; m++) {
+          const ntw = g32(bMvTwist, tb + m);
+          s32(ks, out + m, g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw));
+        }
+      }
+      for (let m = 0; m < 36; m++) {
+        if (kdGet(g32(ks, m)) == 15) sink++;
+      }
+    }
+    for (; i < bfsCurN; i++) {
+      const node = i32(load<u32>(bfsCur.dataStart + (usize(i) << 2)));
+      sink += benchNode(node / N_TWIST, node % N_TWIST, 4);
+    }
+  }
+  edgeSink = sink;
+  return bfsCurN;
+}
+
+const chunkKeys = new Int32Array(2048 * 18);
+export function benchExpandChunked(reps: i32): i32 {
+  buildClassMoves();
+  buildKeyBall(7, 0);
+  const ck = chunkKeys.dataStart;
+  let sink = 0;
+  const CH: i32 = 2048;
+  for (let rep = 0; rep < reps; rep++) {
+    for (let s0 = 0; s0 < bfsCurN; s0 += CH) {
+      const n = min(CH, bfsCurN - s0);
+      for (let i = 0; i < n; i++) {
+        const node = i32(load<u32>(bfsCur.dataStart + (usize(s0 + i) << 2)));
+        const c = node / N_TWIST;
+        const tb = (node % N_TWIST) * 18;
+        const cb = c * 18;
+        const out = i * 18;
+        for (let m = 0; m < 18; m++) {
+          const ntw = g32(bMvTwist, tb + m);
+          s32(ck, out + m, g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw));
+        }
+      }
+      for (let i = 0; i < n * 18; i++) {
+        if (kdGet(g32(ck, i)) == 15) sink++;
+      }
+    }
+  }
+  edgeSink = sink;
+  return bfsCurN;
+}
+
+// expandFast's sibling for the scan build: same successor tables,
+// labels written directly (no frontier bitset). Batched like
+// expandFast: all 18 keys first, then probes and labels.
+function expandNodeScan(c: i32, u: i32, r: i32): i32 {
+  const cb = c * 18;
+  const tb = u * 18;
+  const ks = keyScratch.dataStart;
+  for (let m = 0; m < 18; m++) {
+    const ntw = g32(bMvTwist, tb + m);
+    s32(ks, m, g32(bCbBase, cb + m) + g32(bConjTwist, g32(bCbSym, cb + m) * N_TWIST + ntw));
+  }
+  let added = 0;
+  for (let m = 0; m < 18; m++) {
+    const nkey = g32(ks, m);
+    if (kdGet(nkey) == 15) added += labelNode(nkey, r, false);
+  }
+  return added;
+}
+
 // Phase-1 bound discipline:
 //   0 = pairwise tables first; the exact table is consulted only for
 //       nodes that pass them at togo <= tabR (the v5 discipline).
@@ -391,6 +911,22 @@ let spent: i32 = 0;
 let stopFlag: bool = false;
 let firstFlag: bool = false;
 let budgetG: i32 = 0;
+// The smallest phase-1 depth the running search will try (searchImpl
+// sets it from d1Min). The togo == 0 handoff in phase1 skips
+// startPhase2 when phase 1's last move is itself a phase-2 move,
+// because the same decomposition is then enumerated one depth lower
+// (the prefix state is still in the subgroup) — sound only when that
+// lower depth is inside the search's range, i.e. depth > d1FloorG.
+let d1FloorG: i32 = 0;
+// Whether phase 2 may open with any move at the phase boundary
+// (see startPhase2). The host enables this only for the deep tier:
+// the unrestricted opening makes every phase-2 attempt in the
+// ordinary searches measurably more expensive (it removes a real
+// duplicate-elimination rule from inside phase 2's first level),
+// while the deep tier is exactly where the blocked decompositions
+// live. Default on (the complete behaviour).
+let p2OpenG: i32 = 1;
+export function setP2Open(v: i32): void { p2OpenG = v; }
 
 // The view's starting coordinates, set by search().
 let gFlip0: i32 = 0;
@@ -425,6 +961,7 @@ function dist2(urToDf: i32, urf: i32, sliceP: i32, parity: i32): i32 {
 
 function phase2(depth: i32, togo: i32, urToDf: i32, urf: i32, sliceP: i32, parity: i32, last: i32): bool {
   spent++;
+  p2Spent++;
   if (spent > budgetG) {
     stopFlag = true;
     return false;
@@ -447,6 +984,7 @@ function phase2(depth: i32, togo: i32, urToDf: i32, urf: i32, sliceP: i32, parit
 }
 
 function startPhase2(d1: i32): void {
+  s2Calls++;
   let urf = gUrf0;
   let fr = gFr0;
   let parity = gParity0;
@@ -463,7 +1001,23 @@ function startPhase2(d1: i32): void {
   const urToDf = g32(bMerge, ul * 336 + ub);
   if (urToDf < 0) return;
   const sliceP = fr % N_SLICE_PERM;
-  const last = d1 == 0 ? 6 : g32(bPath, d1 - 1) / 3;
+  // Phase 2 starts with NO move restriction from phase 1's last move
+  // (last = 6, the start row). The opposite-face ordering rule used
+  // inside each phase is a duplicate-elimination device whose
+  // justification — commuting the two moves past each other — fails
+  // at the phase boundary: moving phase 2's first move into phase 1
+  // would leave the subgroup, so a decomposition whose phase 2 must
+  // open with the opposite face of phase 1's last move (in the
+  // "wrong" order) has no equivalent decomposition the restricted
+  // search could find instead. (Measured: practice i008's only
+  // 17-move split ends phase 1 with L and opens phase 2 with R'; the
+  // restricted handoff enumerated 146M nodes without finding it,
+  // while the endpoint's phase 2 solves in 12 nodes unrestricted.)
+  // A same-face opening merely duplicates the merged decomposition,
+  // which costs a few nodes and nothing else. With p2OpenG off the
+  // historical restricted handoff is used (last = phase 1's last
+  // face), which the host selects for the ordinary searches.
+  const last = p2OpenG != 0 ? 6 : (d1 == 0 ? 6 : g32(bPath, d1 - 1) / 3);
   const d2min = dist2(urToDf, urf, sliceP, parity);
   for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
     if (phase2(d1, d2, urToDf, urf, sliceP, parity, last)) {
@@ -487,6 +1041,7 @@ function startPhase2(d1: i32): void {
 // explored nodes is identical to looking up every node.
 function phase1(depth: i32, togo: i32, flip: i32, twist: i32, slice: i32, last: i32, bSlack: i32): void {
   spent++;
+  p1Spent++;
   if (spent > budgetG) {
     stopFlag = true;
     return;
@@ -504,7 +1059,7 @@ function phase1(depth: i32, togo: i32, flip: i32, twist: i32, slice: i32, last: 
         const d = tabLookup(flip, twist, slice);
         ok = d == 0 || (d < 0 && dist1(flip, twist, slice, 0) == 0);
       }
-      if (ok && (depth == 0 || g32(bInMoves2, g32(bPath, depth - 1)) == 0)) {
+      if (ok && (depth == 0 || depth <= d1FloorG || g32(bInMoves2, g32(bPath, depth - 1)) == 0)) {
         startPhase2(depth);
       }
       return;
@@ -522,7 +1077,7 @@ function phase1(depth: i32, togo: i32, flip: i32, twist: i32, slice: i32, last: 
     // Pairwise tables first; the exact table is consulted for every
     // node that passes them, at any togo.
     if (togo == 0) {
-      if (dist1(flip, twist, slice, 0) == 0 && (depth == 0 || g32(bInMoves2, g32(bPath, depth - 1)) == 0)) {
+      if (dist1(flip, twist, slice, 0) == 0 && (depth == 0 || depth <= d1FloorG || g32(bInMoves2, g32(bPath, depth - 1)) == 0)) {
         startPhase2(depth);
       }
       return;
@@ -548,7 +1103,7 @@ function phase1(depth: i32, togo: i32, flip: i32, twist: i32, slice: i32, last: 
     // the same solutions, or shorter ones found with the nodes the
     // table saved.
     if (togo == 0) {
-      if (dist1(flip, twist, slice, 0) == 0 && (depth == 0 || g32(bInMoves2, g32(bPath, depth - 1)) == 0)) {
+      if (dist1(flip, twist, slice, 0) == 0 && (depth == 0 || depth <= d1FloorG || g32(bInMoves2, g32(bPath, depth - 1)) == 0)) {
         startPhase2(depth);
       }
       return;
@@ -580,9 +1135,9 @@ function phase1(depth: i32, togo: i32, flip: i32, twist: i32, slice: i32, last: 
 // urToUl / ubToDf coordinates and the corner parity of the view state.
 // Returns the best solution length found, or -1; the moves themselves
 // are read back with bestAt(). Nodes used are in nodesUsed().
-export function search(
+function searchImpl(
   flip0: i32, twist0: i32, fr0: i32, urf0: i32, ul0: i32, ub0: i32, parity0: i32,
-  budget: i32, maxLen: i32, d1Cap: i32, first: i32,
+  budget: i32, maxLen: i32, d1Min: i32, d1Cap: i32, first: i32,
 ): i32 {
   gFlip0 = flip0;
   gTwist0 = twist0;
@@ -592,18 +1147,136 @@ export function search(
   gUb0 = ub0;
   gParity0 = parity0;
   budgetG = budget;
+  d1FloorG = d1Min;
   firstFlag = first != 0;
   bestLen = maxLen + 1;
   hasBest = false;
   spent = 0;
+  p1Spent = 0;
+  p2Spent = 0;
+  s2Calls = 0;
   stopFlag = false;
   const slice0 = fr0 / N_SLICE_PERM;
   let cap = d1Cap < maxLen ? d1Cap : maxLen;
-  for (let d1 = 0; d1 <= cap && d1 < bestLen && !stopFlag; d1++) {
+  for (let d1 = d1Min; d1 <= cap && d1 < bestLen && !stopFlag; d1++) {
     phase1(0, d1, flip0, twist0, slice0, 6, -1);
+  }
+  return hasBest ? bestLen : -1;
+}
+
+export function search(
+  flip0: i32, twist0: i32, fr0: i32, urf0: i32, ul0: i32, ub0: i32, parity0: i32,
+  budget: i32, maxLen: i32, d1Cap: i32, first: i32,
+): i32 {
+  return searchImpl(flip0, twist0, fr0, urf0, ul0, ub0, parity0, budget, maxLen, 0, d1Cap, first);
+}
+
+// The same search restricted to phase-1 depths in [d1Min, d1Cap]:
+// the deep tier uses it to hunt splits at exactly d1 = 14 without
+// re-walking the shallower cones the d1 <= 13 pass already covered.
+export function searchD1(
+  flip0: i32, twist0: i32, fr0: i32, urf0: i32, ul0: i32, ub0: i32, parity0: i32,
+  budget: i32, maxLen: i32, d1Min: i32, d1Cap: i32, first: i32,
+): i32 {
+  return searchImpl(flip0, twist0, fr0, urf0, ul0, ub0, parity0, budget, maxLen, d1Min, d1Cap, first);
+}
+
+// ---- deep-tier phase 1: bound checked on the child ------------------
+// phase1 above tests the bound when a node is ENTERED, so every
+// generated child costs a recursive call even when the bound kills it
+// at once — at the fringe of a depth-14 cone, where most children
+// die, that is ~8x the calls of the enumeration itself (measured:
+// 146.6M calls against 17.7M bound-passing nodes for the same tree).
+// phase1D tests the bound on the child inside the parent's move loop
+// and recurses only into children that pass. The semantics are
+// phase1's mode 1 exactly (the deep tier's mode): same bound, same
+// slack inheritance (the child's slack is computed by the parent's
+// test), same handoff at togo == 0 — a node is only ever entered
+// once its bound pass is established, so at togo == 0 its distance
+// is known to be 0. Node budgets here count bound-passing nodes.
+// Used only by searchDeep (the deep tier); the ordinary searches
+// keep phase1 and its calibrated budgets untouched.
+function phase1D(depth: i32, togo: i32, flip: i32, twist: i32, slice: i32, last: i32, slack: i32): void {
+  spent++;
+  p1Spent++;
+  if (spent > budgetG) {
+    stopFlag = true;
+    return;
+  }
+  if (togo == 0) {
+    if (depth == 0 || depth <= d1FloorG || g32(bInMoves2, g32(bPath, depth - 1)) == 0) {
+      startPhase2(depth);
+    }
+    return;
+  }
+  const childSlackBase = slack >= 2 ? slack - 2 : -1;
+  const base = last * 18;
+  const n = g32(bNext1Len, last);
+  for (let k = 0; k < n; k++) {
+    const m = g32(bNext1, base + k);
+    const nflip = g32(bMvFlip, flip * 18 + m);
+    const ntwist = g32(bMvTwist, twist * 18 + m);
+    const nslice = g32(bMvSlice, slice * 18 + m);
+    let cs = childSlackBase;
+    if (cs < 0) {
+      const d = tabLookup(nflip, ntwist, nslice);
+      if (d < 0) {
+        if (dist1(nflip, ntwist, nslice, togo - 1) > togo - 1) continue;
+      } else {
+        if (d > togo - 1) continue;
+        cs = togo - 1 - d;
+      }
+    }
+    s32(bPath, depth, m);
+    phase1D(depth + 1, togo - 1, nflip, ntwist, nslice, m / 3, cs);
+    if (stopFlag) return;
+  }
+}
+
+// The deep tier's search entry: phase1D over phase-1 depths in
+// [d1Min, d1Cap], with the root's own bound test per depth (a depth
+// below the root's exact distance is skipped without a call).
+export function searchDeep(
+  flip0: i32, twist0: i32, fr0: i32, urf0: i32, ul0: i32, ub0: i32, parity0: i32,
+  budget: i32, maxLen: i32, d1Min: i32, d1Cap: i32, first: i32,
+): i32 {
+  gFlip0 = flip0;
+  gTwist0 = twist0;
+  gFr0 = fr0;
+  gUrf0 = urf0;
+  gUl0 = ul0;
+  gUb0 = ub0;
+  gParity0 = parity0;
+  budgetG = budget;
+  d1FloorG = d1Min;
+  firstFlag = first != 0;
+  bestLen = maxLen + 1;
+  hasBest = false;
+  spent = 0;
+  p1Spent = 0;
+  p2Spent = 0;
+  s2Calls = 0;
+  stopFlag = false;
+  const slice0 = fr0 / N_SLICE_PERM;
+  let cap = d1Cap < maxLen ? d1Cap : maxLen;
+  for (let d1 = d1Min; d1 <= cap && d1 < bestLen && !stopFlag; d1++) {
+    const d = tabLookup(flip0, twist0, slice0);
+    if (d < 0) {
+      if (dist1(flip0, twist0, slice0, d1) > d1) continue;
+      phase1D(0, d1, flip0, twist0, slice0, 6, -1);
+    } else {
+      if (d > d1) continue;
+      phase1D(0, d1, flip0, twist0, slice0, 6, d1 - d);
+    }
   }
   return hasBest ? bestLen : -1;
 }
 
 export function bestAt(i: i32): i32 { return g32(bBestPath, i); }
 export function nodesUsed(): i32 { return spent; }
+let p1Spent: i32 = 0;
+let p2Spent: i32 = 0;
+let s2Calls: i32 = 0;
+export function p1Used(): i32 { return p1Spent; }
+export function p2Used(): i32 { return p2Spent; }
+export function s2Used(): i32 { return s2Calls; }
