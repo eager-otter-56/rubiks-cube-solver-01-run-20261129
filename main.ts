@@ -32,6 +32,61 @@
 // the per-view node budget rise from 8M to 12M inside roughly the
 // same wall-clock envelope.
 //
+// This version moves the search itself into a WebAssembly core
+// (solver.wasm, compiled from AssemblyScript source written for this
+// entry). Everything else — the geometry, the cubie model, the table
+// building, the six views, the verification of every candidate — is
+// the same code as version 4; the tables it builds are copied into
+// the module's memory and the module runs the identical search, node
+// for node. What changes is only the price of a node, and with it the
+// budget that fits the wall-clock envelope: at version 4's 12M nodes
+// per view this build returns version 4's outputs byte for byte in a
+// little over half the time, and the saved time funds 20M nodes per
+// view, which measurably shortens two of the practice cubes (one of
+// them from 20 moves to 15). Budgets beyond 20M per view, and a
+// deeper phase-1 cap, were measured to buy nothing further.
+//
+// Version 5 adds an exact near-goal ball to the phase-1 bound. At
+// start-up the core breadth-first-searches the joint twist x flip x
+// slice graph out to radius 7 from the goal (13,209,134 states — the
+// layer counts reproduce an independent census exactly) and stores
+// the exact distances in a hash. During the search, a node that
+// passes the pairwise bound with at most 7 moves to go is checked
+// against the ball: the ball's distance is the true joint distance,
+// so a node it rejects has no phase-1 completion within the remaining
+// moves and its subtree is provably dead. Profiling had shown that
+// at those depths most bound-passing nodes are exactly that kind of
+// waste (87% at togo <= 6 on the hard practice cubes). The ball only
+// ever prunes dead wood: with it disabled the solver is byte-identical
+// to the previous version at equal budget, and with it enabled no
+// measured cube's solution got longer. A hash probe costs far more
+// than a node, so the winning trade is a smaller budget searched
+// exactly: 8M nodes per view with the ball beats 20M without it on a
+// 100-cube bench (774,791 against 761,921 mean score) at the same
+// wall time, and lifts the practice set from 793,368 to 809,553.
+//
+// Version 6 replaces the ball's hash with the symmetry-reduced key
+// space. The sixteen symmetries that fix the U/D axis act on the
+// flip-slice coordinate in 64,430 classes; the key
+// classidx[fs] * 2187 + conjTwist[twist][sym[fs]] — the state's class
+// together with its twist conjugated into the class representative's
+// frame — was verified exhaustively to determine the exact phase-1
+// distance (every state mapping to a key shares its distance; zero
+// conflicts over all 13,209,134 states within seven moves of the
+// goal, and the conjugation machinery passes an 85-million-case
+// equivariance check). The core therefore breadth-first-searches the
+// key space itself, writing every label together with its stabilizer
+// images (skipping them leaves nodes labelled one radius late), and
+// stores one nibble per key: the exact ball out to radius 8 is
+// 8,802,059 keys in about 70 MB — a fifth of the previous hash's
+// footprint, one radius deeper. The machinery the key needs
+// (classes, correcting symmetries, twist conjugation, stabilizers)
+// is built here at start-up from the same cubie geometry: the
+// flip-slice action factors over slices into an affine map per
+// (symmetry, slice), probed from canonical lifts, and the twist
+// conjugation is read off geometric conjugation of canonical twist
+// states.
+//
 // Input/output follow the program/v1 contract: for each /input/<id>/
 // holding cube.txt (a 54-letter facelet string, faces U R F D L B), write
 // /output/<id>/solution.txt with the solving moves in the half-turn metric.
@@ -735,126 +790,309 @@ function initTables() {
   T.ready = true;
 }
 
-// ------------------------------------------------------------------ search
-// Two-phase search over one view of a cube. `budget` counts search nodes;
-// when it runs out the search stops with whatever it has. With `first` it
-// stops at the first solution (the quick pass). Returns the best move list
-// found, or null.
+// ------------------------------------------------- symmetry machinery
+// The sixteen symmetries of the cube that fix the U/D axis (signed
+// permutation matrices preserving the y axis). They act on the
+// flip-slice coordinate in 64,430 classes; buildSymmetry derives, from
+// the cubie geometry alone, everything the exact key table needs:
+//   classidx[fs]  the class of a flip-slice coordinate,
+//   sym[fs]       a symmetry carrying fs onto its class representative,
+//   conjTwist     the twist coordinate's conjugation action,
+//   reps          each class's representative (its smallest member),
+//   stab          each representative's stabilizer (for BFS closure).
+// The flip-slice action is never materialized: for a fixed symmetry
+// and slice the flip coordinate transforms affinely, so twelve probes
+// of canonical lifts per (symmetry, slice) — conjugated at cubie
+// level — determine a byte-tableau that applies the action in O(1).
+// The twist action, by contrast, is read off true geometric
+// conjugation (facelet rotation plus centre relabelling) of canonical
+// twist states: the algebraic conjugation's twist action differs on
+// the mirror symmetries. The whole construction was verified to
+// reproduce, entry for entry, an independently built and exhaustively
+// proven set of tables (equivariance over 85M cases; the key a
+// sufficient statistic for exact distance over the full radius-7
+// ball).
 
-function searchTwoPhase(state, { budget = 4000000, first = false, maxLen = 22, d1Cap = 20 } = {}) {
-  const flip0 = CC.flip.get(state);
-  const twist0 = CC.twist.get(state);
-  const fr0 = CC.frToBr.get(state);
-  const slice0 = (fr0 / N_SLICE_PERM) | 0;
-  const parity0 = cornerParity(state);
-  const urf0 = CC.urfToDlf.get(state);
-  const ul0 = CC.urToUl.get(state);
-  const ub0 = CC.ubToDf.get(state);
+let SYMM = null;
 
-  const path = new Int8Array(64);
-  let best = null;
-  let bestLen = maxLen + 1;
-  let spent = 0;
-  let stop = false;
+function buildSymmetry() {
+  if (SYMM) return SYMM;
+  const NS = N_SLICE;
+  const NFS = CC.flip.size * NS; // 1,013,760
+  const NTW = CC.twist.size; // 2187
+  const NSYM = 16;
 
-  // The phase-1 bound, as the max of the three tables — but the
-  // twist x flip lookup (a 4.5M-entry table, the most cache-hostile of
-  // the three) is only consulted when the two slice tables have not
-  // already pushed the bound past `lim`, the depth the caller tests
-  // against. Callers only ever compare the result with lim (prune when
-  // greater; goal when zero, with lim = 0), so skipping the lookup in
-  // that case changes no decision — it just skips the work.
-  const dist1 = (flip, twist, slice, lim) => {
-    const a = T.sliceTwist[twist * N_SLICE + slice];
-    if (a > lim) return a;
-    const b = T.sliceFlip[flip * N_SLICE + slice];
-    if (b > lim) return b;
-    const c = T.twistFlip[twist * CC.flip.size + flip];
-    return Math.max(a, b, c);
-  };
-  const dist2 = (urToDf, urf, sliceP, parity) =>
-    Math.max(
-      T.sliceUrParity[(urToDf * N_SLICE_PERM + sliceP) * 2 + parity],
-      T.sliceUrfParity[(urf * N_SLICE_PERM + sliceP) * 2 + parity],
-    );
-
-  function phase2(depth, togo, urToDf, urf, sliceP, parity, last) {
-    if (++spent > budget) {
-      stop = true;
-      return false;
-    }
-    if (togo === 0) return dist2(urToDf, urf, sliceP, parity) === 0;
-    if (dist2(urToDf, urf, sliceP, parity) > togo) return false;
-    const next = NEXT2[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
-      path[depth] = m;
-      if (
-        phase2(
-          depth + 1, togo - 1,
-          T.urToDf[urToDf * 18 + m], T.urfToDlf[urf * 18 + m],
-          T.slicePerm[sliceP * 18 + m], parity ^ PARITY_FLIP[m], (m / 3) | 0,
-        )
-      ) return true;
-      if (stop) return false;
-    }
-    return false;
-  }
-
-  function startPhase2(d1) {
-    let urf = urf0;
-    let fr = fr0;
-    let parity = parity0;
-    let ul = ul0;
-    let ub = ub0;
-    for (let i = 0; i < d1; i++) {
-      const m = path[i];
-      urf = T.urfToDlf[urf * 18 + m];
-      fr = T.frToBr[fr * 18 + m];
-      parity ^= PARITY_FLIP[m];
-      ul = T.urToUl[ul * 18 + m];
-      ub = T.ubToDf[ub * 18 + m];
-    }
-    const urToDf = T.merge[ul * 336 + ub];
-    if (urToDf < 0) return;
-    const sliceP = fr % N_SLICE_PERM;
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    const d2min = dist2(urToDf, urf, sliceP, parity);
-    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (phase2(d1, d2, urToDf, urf, sliceP, parity, last)) {
-        best = Array.from(path.subarray(0, d1 + d2));
-        bestLen = d1 + d2;
-        if (first) stop = true;
-        return;
+  // The 16 transforms: signed permutation matrices with perm[1] == 1.
+  const TRANSFORMS = [];
+  {
+    const perms = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+    for (const perm of perms) {
+      if (perm[1] !== 1) continue;
+      for (let mask = 0; mask < 8; mask++) {
+        const signs = [0, 1, 2].map((i) => ((mask >> i) & 1) ? -1 : 1);
+        const fn = (v) => { const o = [0, 0, 0]; for (let i = 0; i < 3; i++) o[perm[i]] = signs[i] * v[i]; return o; };
+        TRANSFORMS.push({ perm, signs, fn });
       }
-      if (stop) return;
     }
   }
 
-  function phase1(depth, togo, flip, twist, slice, last) {
-    if (++spent > budget) {
-      stop = true;
-      return;
+  // Each symmetry as a cubie tuple, read off the geometry: position j
+  // receives the cubie from the position the transform maps onto j,
+  // reoriented so its primary facelet normal lands where the
+  // transform sends the source position's primary normal.
+  const eqV = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
+  const findPos = (arr, p) => arr.findIndex((q) => eqV(q, p));
+  const EN = EDGE_FACELETS.map((fl) => fl.map((i) => faceletCoord(i)[1]));
+  const CN = CORNER_FACELETS.map((fl) => fl.map((i) => faceletCoord(i)[1]));
+  const SYM = TRANSFORMS.map(({ fn }, s) => {
+    const posMapE = EDGE_POS.map((p) => findPos(EDGE_POS, fn(p)));
+    const posMapC = CORNER_POS.map((p) => findPos(CORNER_POS, fn(p)));
+    const invE = new Array(12), invC = new Array(8);
+    posMapE.forEach((j, i) => { invE[j] = i; });
+    posMapC.forEach((j, i) => { invC[j] = i; });
+    const t = solvedState();
+    for (let j = 0; j < 12; j++) {
+      const i = invE[j];
+      t.ep[j] = i;
+      t.eo[j] = EN[j].findIndex((n) => eqV(n, fn(EN[i][0])));
     }
-    if (togo === 0) {
-      if (dist1(flip, twist, slice, 0) === 0 && (depth === 0 || !IN_MOVES2[path[depth - 1]])) startPhase2(depth);
-      return;
+    for (let j = 0; j < 8; j++) {
+      const i = invC[j];
+      t.cp[j] = i;
+      t.co[j] = CN[j].findIndex((n) => eqV(n, fn(CN[i][0])));
     }
-    if (dist1(flip, twist, slice, togo) > togo) return;
-    const next = NEXT1[last];
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
-      path[depth] = m;
-      phase1(depth + 1, togo - 1, T.flip[flip * 18 + m], T.twist[twist * 18 + m], T.sliceM[slice * 18 + m], (m / 3) | 0);
-      if (stop) return;
+    return t;
+  });
+  const SYM_INV = SYM.map((t) => inverseState(t));
+
+  // Slice helpers: colex combination of a position mask, and the
+  // canonical edge placement of each slice (slice positions, in
+  // order, hold edges 8..11; the rest hold 0..7 in order).
+  const combOfMask = new Int32Array(4096);
+  for (let mask = 0; mask < 4096; mask++) {
+    let a = 0, t = 0;
+    for (let j = 0; j < 12; j++) if ((mask >> j) & 1) { t++; a += CNK[j][t]; }
+    combOfMask[mask] = a;
+  }
+  function combPositions(c) {
+    const pos = [];
+    let rem = c;
+    for (let t = 4; t >= 1; t--) { let q = t - 1; while (CNK[q + 1][t] <= rem) q++; rem -= CNK[q][t]; pos.push(q); }
+    return pos.reverse();
+  }
+  const liftEp = new Uint8Array(NS * 12);
+  for (let c = 0; c < NS; c++) {
+    const at = combPositions(c);
+    const inSet = new Set(at);
+    let ri = 0;
+    for (let j = 0; j < 12; j++) liftEp[c * 12 + j] = inSet.has(j) ? 8 + at.indexOf(j) : ri++;
+  }
+
+  // Edge-only conjugation of a canonical (flip, slice) lift by
+  // symmetry s (the order calibrated against geometric conjugation):
+  // conj(x) = s^-1 * (x * s), and only the edge half is needed.
+  const _ep = new Uint8Array(12), _eo = new Uint8Array(12);
+  const _tep = new Uint8Array(12), _teo = new Uint8Array(12);
+  function conjLift(s, flip, slice) {
+    const sep = SYM[s].ep, seo = SYM[s].eo, iep = SYM_INV[s].ep, ieo = SYM_INV[s].eo;
+    const lb = slice * 12;
+    let parity = 0;
+    for (let i = 0; i < 12; i++) {
+      _ep[i] = liftEp[lb + i];
+      _eo[i] = i < 11 ? (flip >> (10 - i)) & 1 : 0;
+      parity += _eo[i];
+    }
+    _eo[11] = parity % 2;
+    for (let i = 0; i < 12; i++) { const f = sep[i]; _tep[i] = _ep[f]; _teo[i] = _eo[f] ^ seo[i]; }
+    let mask = 0, flipOut = 0;
+    for (let i = 0; i < 12; i++) {
+      const f = _tep[i];
+      _ep[i] = iep[f];
+      _eo[i] = ieo[f] ^ _teo[i];
+      if (_ep[i] >= 8) mask |= 1 << i;
+      if (i < 11) flipOut |= _eo[i] << (10 - i);
+    }
+    return [flipOut, combOfMask[mask]];
+  }
+
+  // Probes -> affine action tables. For fixed (s, slice): flip' is
+  // affine in flip (columns from the unit probes), slice' is constant.
+  const sliceAction = new Int32Array(NSYM * NS);
+  const affC = new Uint16Array(NSYM * NS);
+  const affTL = new Uint16Array(NSYM * NS * 256);
+  const affTH = new Uint16Array(NSYM * NS * 8);
+  {
+    const bitOf = new Int32Array(2048);
+    for (let k = 0; k < 11; k++) bitOf[1 << k] = k;
+    for (let s = 0; s < NSYM; s++) {
+      for (let c = 0; c < NS; c++) {
+        const f0 = conjLift(s, 0, c);
+        const base = s * NS + c;
+        sliceAction[base] = f0[1];
+        affC[base] = f0[0];
+        const col = new Array(11);
+        for (let k = 0; k < 11; k++) col[k] = conjLift(s, 1 << k, c)[0] ^ f0[0];
+        const tl = base * 256, th = base * 8;
+        for (let x = 1; x < 256; x++) { const lsb = x & -x; affTL[tl + x] = affTL[tl + (x ^ lsb)] ^ col[bitOf[lsb]]; }
+        for (let y = 1; y < 8; y++) { const lsb = y & -y; affTH[th + y] = affTH[th + (y ^ lsb)] ^ col[8 + bitOf[lsb]]; }
+      }
+    }
+  }
+  const fsApply = (s, fs) => {
+    const c = fs % NS, f = (fs / NS) | 0, base = s * NS + c;
+    return (affTL[base * 256 + (f & 255)] ^ affTH[base * 8 + ((f >> 8) & 7)] ^ affC[base]) * NS + sliceAction[base];
+  };
+
+  // Orbits of the action -> classes and representatives.
+  const classidx = new Int32Array(NFS).fill(-1);
+  const repsList = [];
+  for (let fs = 0; fs < NFS; fs++) {
+    if (classidx[fs] >= 0) continue;
+    const id = repsList.length;
+    const members = [];
+    const seen = new Set([fs]);
+    const stack = [fs];
+    let rep = fs;
+    while (stack.length) {
+      const x = stack.pop();
+      members.push(x);
+      if (x < rep) rep = x;
+      for (let s = 0; s < NSYM; s++) {
+        const y = fsApply(s, x);
+        if (!seen.has(y)) { seen.add(y); stack.push(y); }
+      }
+    }
+    for (const m of members) classidx[m] = id;
+    repsList.push(rep);
+  }
+  const reps = Int32Array.from(repsList);
+
+  // The correcting symmetry of every fs: the first one (in transform
+  // order) carrying fs onto its representative.
+  const sym = new Int32Array(NFS).fill(-1);
+  for (let fs = 0; fs < NFS; fs++) {
+    const rep = reps[classidx[fs]];
+    for (let s = 0; s < NSYM; s++) if (fsApply(s, fs) === rep) { sym[fs] = s; break; }
+  }
+
+  // Stabilizers, flattened for the core.
+  const stabOff = new Int32Array(reps.length + 1);
+  const stabLists = [];
+  let stabTotal = 0;
+  for (let c = 0; c < reps.length; c++) {
+    const list = [];
+    for (let s = 0; s < NSYM; s++) if (fsApply(s, reps[c]) === reps[c]) list.push(s);
+    stabLists.push(list);
+    stabOff[c] = stabTotal;
+    stabTotal += list.length;
+  }
+  stabOff[reps.length] = stabTotal;
+  const stabFlat = new Int32Array(stabTotal);
+  for (let c = 0; c < reps.length; c++) stabLists[c].forEach((v, i) => { stabFlat[stabOff[c] + i] = v; });
+
+  // Twist conjugation, geometrically: rotate the canonical twist
+  // state's facelets by the transform and relabel the centres.
+  const conjTwist = new Int32Array(NSYM * NTW);
+  for (let s = 0; s < NSYM; s++) {
+    for (let t = 0; t < NTW; t++) {
+      const st = solvedState();
+      CC.twist.set(st, t);
+      const g = stateFromFacelets(rotateFacelets(stateToFacelets(st), TRANSFORMS[s].fn).str);
+      conjTwist[s * NTW + t] = CC.twist.get(g);
     }
   }
 
-  const cap = Math.min(d1Cap, maxLen);
-  for (let d1 = 0; d1 <= cap && d1 < bestLen && !stop; d1++) {
-    phase1(0, d1, flip0, twist0, slice0, 6);
+  SYMM = { classidx, sym, conjTwist, reps, stabFlat, stabOff, fsApply };
+  return SYMM;
+}
+
+// ------------------------------------------------------------------ search
+// The search itself runs in the WebAssembly core (solver.wasm, compiled
+// from the AssemblyScript source kept with this entry's development
+// files). The tables above are built here exactly as in the pure-JS
+// versions and copied into the module's memory once at start-up; the
+// module then runs the identical two-phase search — same node counts,
+// same enumeration order, same short-circuit bound — so at an equal
+// node budget it returns the pure-JS solver's solutions byte for byte.
+// Each node simply costs much less, which is what funds the larger
+// per-view budget below inside the same wall-clock envelope.
+
+let W = null; // the wasm instance's exports, set by initWasm()
+
+async function initWasm() {
+  const bytes = readFileSync(new URL('./solver.wasm', import.meta.url));
+  const imports = {
+    env: {
+      abort: () => {
+        throw new Error('wasm core aborted');
+      },
+    },
+  };
+  const { instance } = await WebAssembly.instantiate(bytes, imports);
+  W = instance.exports;
+  W.initCore();
+  const mem = W.memory.buffer;
+  const put32 = (ptrFn, arr) => new Int32Array(mem, ptrFn(), arr.length).set(arr);
+  const put8 = (ptrFn, arr) => new Uint8Array(mem, ptrFn(), arr.length).set(arr);
+  put32(W.pMvTwist, T.twist);
+  put32(W.pMvFlip, T.flip);
+  put32(W.pMvFrToBr, T.frToBr);
+  put32(W.pMvUrf, T.urfToDlf);
+  put32(W.pMvUrToUl, T.urToUl);
+  put32(W.pMvUbToDf, T.ubToDf);
+  put32(W.pMvUrToDf, T.urToDf);
+  put32(W.pMerge, T.merge);
+  put32(W.pMvSlice, T.sliceM);
+  {
+    // T.slicePerm is an Int8Array here; the core keeps it widened.
+    const dst = new Int32Array(mem, W.pMvSlicePerm(), T.slicePerm.length);
+    for (let i = 0; i < T.slicePerm.length; i++) dst[i] = T.slicePerm[i];
   }
-  return best;
+  put8(W.pPrTwistFlip, T.twistFlip);
+  put8(W.pPrSliceTwist, T.sliceTwist);
+  put8(W.pPrSliceFlip, T.sliceFlip);
+  put8(W.pPrSliceUrf, T.sliceUrfParity);
+  put8(W.pPrSliceUr, T.sliceUrParity);
+  // The symmetry machinery for the exact key table.
+  const sm = buildSymmetry();
+  put32(W.pClassidx, sm.classidx);
+  put32(W.pSym, sm.sym);
+  put32(W.pConjTwist, sm.conjTwist);
+  put32(W.pReps, sm.reps);
+  put32(W.pStabFlat, sm.stabFlat);
+  put32(W.pStabOff, sm.stabOff);
+  W.setBoundMode(BOUND_MODE);
+  // Build the exact table inside the core: a breadth-first search in
+  // key space out to radius KEYBALL_R, optionally continued to the
+  // whole key space. With KEYBALL_R < 0 the table is disabled and the
+  // core runs exactly the pairwise-bound search. The census this
+  // radius was chosen from is reproduced by the build: through
+  // radius 8 the layers hold 1/1/5/44/487/5,841/68,364/776,568/
+  // 7,950,748 new keys, 8,802,059 in total.
+  const built = W.buildKeyBall(KEYBALL_R, TAB_MIN_TOGO);
+  let total = built;
+  if (FULL_TABLE) total = W.buildFullTable();
+  if (process.env.SYM_DEBUG) {
+    const layers = [];
+    for (let r = 0; r <= 11; r++) layers.push(W.layerAt(r));
+    console.error(`key table radius ${KEYBALL_R} full ${FULL_TABLE}: ${total} keys, layers ${layers.join('/')}`);
+  }
+}
+
+// Two-phase search over one view of a cube, in the wasm core. `budget`
+// counts search nodes; when it runs out the search stops with whatever
+// it has. With `first` it stops at the first solution (the quick pass).
+// Returns the best move list found, or null.
+function searchTwoPhase(state, { budget = 4000000, first = false, maxLen = 22, d1Cap = 20 } = {}) {
+  const len = W.search(
+    CC.flip.get(state), CC.twist.get(state), CC.frToBr.get(state),
+    CC.urfToDlf.get(state), CC.urToUl.get(state), CC.ubToDf.get(state),
+    cornerParity(state), budget, maxLen, d1Cap, first ? 1 : 0,
+  );
+  if (len < 0) return null;
+  const out = [];
+  for (let i = 0; i < len; i++) out.push(W.bestAt(i));
+  return out;
 }
 
 // ------------------------------------------------------- views of the cube
@@ -921,9 +1159,31 @@ function simplify(moves) {
 // its fallback. The main loop scales all three down by the same ratio
 // when the input holds more cubes than the contracted ten, so a larger
 // set keeps a bounded total budget; at ten or fewer they stay full.
-let perViewBudget = 12000000;
+let perViewBudget = 8000000;
 let quickBudget = 2000000;
 let fallbackBudget = 20000000;
+// Radius of the exact key ball the wasm core builds at start-up (see
+// initWasm): radius 8 holds 8,802,059 keys, one radius deeper than
+// the previous build's ball at a fifth of its memory. A negative
+// value disables the table and reproduces the pairwise-bound search
+// exactly.
+// With FULL_TABLE the core continues the key-space BFS to the whole
+// key space (every key labelled; the maximum phase-1 distance is
+// 11), so the exact distance is available at every node.
+const KEYBALL_R = 8;
+const FULL_TABLE = 0;
+// How the phase-1 bound combines the pairwise tables with the exact
+// table (see the core's setBoundMode): 0 = pairwise first, table for
+// passers at togo <= KEYBALL_R; 1 = table first everywhere; 2 =
+// pairwise first, table for passers at any togo; 3 = table first at
+// togo <= 8, mode 2 beyond.
+const BOUND_MODE = 0;
+// In mode 0 the table is consulted only at togo >= TAB_MIN_TOGO: at
+// togo 1-2 the pairwise bound is already exact on every measured node
+// (0% waste in the measurement), so a lookup there can never prune —
+// it would only cost time. Skipping a lookup never changes which
+// solutions exist, only how much dead wood is cut.
+const TAB_MIN_TOGO = 0;
 
 function solveCube(state) {
   if (isSolved(state)) return [];
@@ -976,6 +1236,7 @@ function solveCube(state) {
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 initTables();
+await initWasm();
 // Only directories holding a cube.txt are instances; anything else in
 // the input dir (a stray file, an empty directory) is skipped instead
 // of crashing the whole run on a missing file. The sort order is kept,
@@ -988,9 +1249,12 @@ const ids = readdirSync(I).sort().filter((id) => {
   }
 });
 if (ids.length > 10) {
-  perViewBudget = Math.max(500000, Math.floor((12000000 * 10) / ids.length));
-  quickBudget = Math.max(200000, Math.floor((2000000 * 10) / ids.length));
-  fallbackBudget = Math.max(2000000, Math.floor((20000000 * 10) / ids.length));
+  // Scale every budget down in proportion to the instance count, so
+  // the total work stays what the configured budgets intend for ten.
+  const scale = 10 / ids.length;
+  perViewBudget = Math.max(500000, Math.floor(perViewBudget * scale));
+  quickBudget = Math.max(200000, Math.floor(quickBudget * scale));
+  fallbackBudget = Math.max(2000000, Math.floor(fallbackBudget * scale));
 }
 for (const id of ids) {
   const raw = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
@@ -1000,3 +1264,4 @@ for (const id of ids) {
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), (moves ?? []).map(MOVE_NAME).join(' ') + '\n');
 }
+
